@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+use itertools::Itertools as _;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
 use thiserror_ext::AsReport as _;
@@ -21,7 +22,7 @@ use super::{ChatRenderer, RenderedPrompt, tool_call_arguments_or_empty};
 use crate::error::{Result, bail_invalid_continue_final_message, invalid_continue_final_message};
 use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatRequest, ResolvedToolContext};
 use crate::{
-    AssistantContentBlock, AssistantMessageExt, ChatTool, Error, LoadModelBackendsOptions,
+    AssistantContentBlock, AssistantMessageExt, ChatTool, Error, LoadModelBackendsOptions, Phase,
 };
 
 mod developer;
@@ -362,6 +363,9 @@ struct TemplateMessage<'a> {
     tool_calls: Option<Vec<TemplateToolCall>>,
     // Tool-role messages refer back to the assistant call they are answering.
     tool_call_id: Option<String>,
+    // Muse templates route an assistant message to its recipient, `user` when
+    // unset. Set to `commentary` for commentary text that carries its phase.
+    recipient: Option<&'static str>,
 }
 
 /// Chat content in the two shapes HF templates commonly expect.
@@ -457,6 +461,7 @@ fn to_template_message<'a>(
             reasoning_content: None,
             tool_calls: None,
             tool_call_id: None,
+            recipient: None,
         },
         ChatMessage::Developer { content, tools } => TemplateMessage {
             role: "developer",
@@ -466,6 +471,7 @@ fn to_template_message<'a>(
             reasoning_content: None,
             tool_calls: None,
             tool_call_id: None,
+            recipient: None,
         },
         ChatMessage::User { content } => TemplateMessage {
             role: "user",
@@ -475,10 +481,21 @@ fn to_template_message<'a>(
             reasoning_content: None,
             tool_calls: None,
             tool_call_id: None,
+            recipient: None,
         },
         ChatMessage::Assistant { content } => {
             let reasoning = content.reasoning();
             let tool_calls = to_template_tool_calls(content);
+            // One template message has one recipient, so a message that also
+            // holds other text keeps the default: its answer is for the user.
+            let phase = content
+                .iter()
+                .filter_map(|block| match block {
+                    AssistantContentBlock::Text { phase, .. } => Some(*phase),
+                    _ => None,
+                })
+                .all_equal_value();
+            let recipient = (phase == Ok(Some(Phase::Commentary))).then_some("commentary");
             // Each text block is one part of the request's `content`, so the
             // parts reach the template like any other role's.
             let text_parts = content
@@ -499,6 +516,7 @@ fn to_template_message<'a>(
                 reasoning_content: reasoning,
                 tool_calls,
                 tool_call_id: None,
+                recipient,
             }
         }
         ChatMessage::ToolResponse {
@@ -519,6 +537,7 @@ fn to_template_message<'a>(
             reasoning_content: None,
             tool_calls: None,
             tool_call_id: Some(tool_call_id.clone()),
+            recipient: None,
         },
         ChatMessage::Custom { role, content } => TemplateMessage {
             role,
@@ -528,6 +547,7 @@ fn to_template_message<'a>(
             reasoning_content: None,
             tool_calls: None,
             tool_call_id: None,
+            recipient: None,
         },
     })
 }
@@ -798,7 +818,9 @@ mod tests {
         ChatContentPart, ChatMessage, ChatRequest, ChatRole, ChatTool, ChatToolChoice,
         GenerationPromptMode, ResolvedToolContext,
     };
-    use crate::{AssistantContentBlock, ChatRenderer, Error, ErrorKind, InputAudioFormat, Result};
+    use crate::{
+        AssistantContentBlock, ChatRenderer, Error, ErrorKind, InputAudioFormat, Phase, Result,
+    };
 
     const QWEN3_0_6B_TEMPLATE: &str = include_str!("../../../tests/templates/qwen3.jinja");
     const QWEN3_5_0_8B_TEMPLATE: &str = include_str!("../../../tests/templates/qwen35.jinja");
@@ -863,6 +885,35 @@ mod tests {
         .prompt
         .into_text()
         .map_err(|_| unreachable!("HF renderer should return text prompt"))
+    }
+
+    #[test]
+    fn commentary_text_sets_the_template_recipient() {
+        let template = "{% for m in messages %}[{{ m.recipient or 'unset' }}]{% endfor %}";
+        let message = |phases: &[Option<Phase>]| {
+            ChatMessage::assistant_blocks(
+                phases
+                    .iter()
+                    .map(|&phase| AssistantContentBlock::Text {
+                        text: "text".to_string(),
+                        phase,
+                    })
+                    .collect(),
+            )
+        };
+        let commentary = Some(Phase::Commentary);
+        let answer = Some(Phase::FinalAnswer);
+        let request = sample_request(vec![
+            message(&[commentary, commentary]),
+            message(&[answer]),
+            message(&[None]),
+            // The answer in the same message is for the user.
+            message(&[commentary, answer]),
+        ]);
+        assert_eq!(
+            render(Some(template), &request).unwrap(),
+            "[commentary][unset][unset][unset]"
+        );
     }
 
     #[test]
